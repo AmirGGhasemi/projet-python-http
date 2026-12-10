@@ -13,6 +13,10 @@ Puis ouvrir http://localhost:8000/exemple.txt dans le navigateur.
 Arrêt : Ctrl + C
 
 Diagrammes correspondants : D3 (démarrer), D4 (arrêter), D5 (servir un fichier).
+
+Étape 2 : le serveur gère aussi
+  - l'en-tête "Range" (envoyer seulement une partie du fichier -> 206)
+  - la méthode HEAD (envoyer seulement les en-têtes, pour connaître la taille)
 """
 
 import os
@@ -120,15 +124,32 @@ class ServeurHTTP:
             # 1) Lire et analyser la requête
             octets = connexion.lire_entetes()
             requete = RequeteHTTP.depuis_octets(octets)
-            print(connexion.adresse[0], "->", requete.methode, requete.chemin)
+            print(connexion.adresse[0], "->", requete.methode, requete.chemin,
+                  requete.entetes.get("range", ""))
 
-            # 2) On n'accepte que GET
-            if requete.methode != "GET":
+            # 2) On n'accepte que GET et HEAD
+            #    (HEAD = comme GET, mais sans le corps : sert à connaître la taille)
+            if requete.methode not in ("GET", "HEAD"):
                 raise ErreurHTTP(405, "méthode non autorisée")
 
-            # 3) Trouver le fichier puis l'envoyer
+            # 3) Trouver le fichier
             fichier = self._chercher_fichier(requete.chemin)
-            self._envoyer_fichier(connexion, fichier)
+            taille = os.path.getsize(fichier)
+
+            # 4) Tout le fichier (200) ou seulement une partie (206) ?
+            plage = None
+            if "range" in requete.entetes:   # noms d'en-têtes en minuscules
+                plage = self._lire_range(requete.entetes["range"], taille)
+
+            if plage is None:
+                debut, fin, code = 0, taille - 1, 200   # tout le fichier
+            else:
+                debut, fin = plage
+                code = 206                              # une partie seulement
+
+            # 5) Envoyer (sans le corps si la méthode est HEAD)
+            avec_corps = (requete.methode == "GET")
+            self._envoyer_fichier(connexion, fichier, debut, fin, code, avec_corps)
 
         except ErreurHTTP as e:
             # Toutes les erreurs "prévues" (400, 404, 405) arrivent ici.
@@ -176,26 +197,76 @@ class ServeurHTTP:
         # Type par défaut : octets bruts (le navigateur propose de télécharger).
         return self.TYPES_MIME.get(extension, "application/octet-stream")
 
-    def _envoyer_fichier(self, connexion, fichier):
-        """Envoie une réponse 200 puis le contenu du fichier."""
-        taille = os.path.getsize(fichier)
+    def _lire_range(self, valeur, taille):
+        """Analyse l'en-tête Range et renvoie (debut, fin), bornes incluses.
 
-        # 1) La ligne de statut + les en-têtes (le corps est vide ici)
+        Formes acceptées (les plus courantes) :
+            "bytes=0-4095"  -> octets 0 à 4095 (4096 octets)
+            "bytes=4096-"   -> de l'octet 4096 jusqu'à la fin du fichier
+        Renvoie None si la forme n'est pas gérée : on enverra alors tout le
+        fichier (200), ce que la norme HTTP autorise.
+        Lève ErreurHTTP(416) si la plage est en dehors du fichier.
+        """
+        if not valeur.startswith("bytes=") or "," in valeur or "-" not in valeur:
+            return None
+
+        # "bytes=0-4095" -> "0" et "4095"
+        debut_txt, fin_txt = valeur[len("bytes="):].split("-", 1)
+        if not debut_txt.isdigit():
+            return None   # ex : "bytes=-500" (les 500 derniers octets) : non géré
+        debut = int(debut_txt)
+
+        if fin_txt == "":
+            fin = taille - 1          # "bytes=4096-" : jusqu'à la fin
+        elif fin_txt.isdigit():
+            fin = int(fin_txt)
+        else:
+            return None
+
+        # Plage impossible : début après la fin du fichier, ou fin < début
+        if debut >= taille or fin < debut:
+            raise ErreurHTTP(416, "plage hors du fichier")
+
+        # Si on demande plus loin que la fin, on s'arrête au dernier octet.
+        fin = min(fin, taille - 1)
+        return debut, fin
+
+    def _envoyer_fichier(self, connexion, fichier, debut, fin, code, avec_corps):
+        """Envoie les octets debut..fin (inclus) du fichier.
+
+        code = 200 (tout le fichier) ou 206 (une partie, étape 2).
+        avec_corps = False pour une requête HEAD (en-têtes seulement).
+        """
+        taille_totale = os.path.getsize(fichier)
+        a_envoyer = fin - debut + 1   # +1 car "fin" est incluse
+
+        # 1) La ligne de statut + les en-têtes
         entetes = {
             "Content-Type": self._type_mime(fichier),
-            "Content-Length": str(taille),
+            "Content-Length": str(a_envoyer),
+            # Annonce au client qu'il peut demander des morceaux (Range)
+            "Accept-Ranges": "bytes",
             "Connection": "close",
         }
-        connexion.envoyer(ReponseHTTP(200, entetes).vers_octets())
+        if code == 206:
+            # Ex : "bytes 0-4095/5000000" = octets 0 à 4095 sur 5000000
+            entetes["Content-Range"] = ("bytes " + str(debut) + "-" + str(fin)
+                                        + "/" + str(taille_totale))
+        connexion.envoyer(ReponseHTTP(code, entetes).vers_octets())
 
-        # 2) Le contenu du fichier, bloc par bloc.
+        if not avec_corps:
+            return   # HEAD : on s'arrête aux en-têtes
+
+        # 2) Le contenu, bloc par bloc, en partant de "debut".
         # On ne charge pas tout le fichier en mémoire : utile pour les gros fichiers.
         with open(fichier, "rb") as f:
-            while True:
-                bloc = f.read(ConnexionHTTP.TAILLE_BLOC)
-                if not bloc:   # b"" = fin du fichier
+            f.seek(debut)   # se placer au bon endroit dans le fichier
+            while a_envoyer > 0:
+                bloc = f.read(min(ConnexionHTTP.TAILLE_BLOC, a_envoyer))
+                if not bloc:   # b"" = fin du fichier (ne devrait pas arriver)
                     break
                 connexion.envoyer(bloc)
+                a_envoyer -= len(bloc)
 
     def _envoyer_erreur(self, connexion, code):
         """Envoie une réponse d'erreur (400, 404, 405...)."""

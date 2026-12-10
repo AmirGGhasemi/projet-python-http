@@ -190,9 +190,11 @@ class ReponseHTTP:
     # Texte associé à chaque code de statut utilisé dans le projet.
     RAISONS = {
         200: "OK",
+        206: "Partial Content",          # étape 2 : réponse à une requête Range
         400: "Bad Request",
         404: "Not Found",
         405: "Method Not Allowed",
+        416: "Range Not Satisfiable",    # étape 2 : plage hors du fichier
         500: "Internal Server Error",
     }
 

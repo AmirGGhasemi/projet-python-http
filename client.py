@@ -13,8 +13,14 @@ Exemples :
 Par défaut, le fichier est enregistré dans le dossier "telechargements/".
 
 Diagramme correspondant : D2 (télécharger un fichier).
+
+Étape 2 : ClientHTTP sait aussi
+  - demander la taille d'un fichier (requête HEAD)   -> taille_fichier()
+  - télécharger un seul bloc du fichier (en-tête Range) -> telecharger_bloc()
+Ces deux méthodes sont utilisées par client_parallele.py.
 """
 
+import io
 import os
 import socket
 import sys
@@ -75,10 +81,86 @@ class ClientHTTP:
         except ErreurHTTP:
             # La réponse du serveur ne respecte pas le format HTTP.
             raise ErreurTelechargement("réponse HTTP invalide")
-        except socket.timeout:
-            raise ErreurTelechargement("le serveur ne répond plus")
+        except OSError:
+            # Délai dépassé (timeout) ou connexion coupée par le serveur
+            # (ConnectionResetError...) : ce sont toutes des OSError.
+            raise ErreurTelechargement("connexion perdue avec le serveur")
         finally:
             # 6) Dans tous les cas, on ferme la connexion.
+            connexion.fermer()
+
+    # ------------------------------------------------------------------
+    # Étape 2 : taille du fichier et téléchargement d'un bloc
+    # ------------------------------------------------------------------
+
+    def taille_fichier(self, chemin):
+        """Demande la taille du fichier au serveur, sans le télécharger.
+
+        On envoie une requête HEAD : le serveur répond avec les mêmes
+        en-têtes que pour un GET (dont Content-Length), mais sans le corps.
+        """
+        connexion = self._ouvrir_connexion()
+        try:
+            self._envoyer_requete(connexion, chemin, "HEAD")
+            reponse = self._recevoir_reponse(connexion)
+            if reponse.code != 200:
+                raise ErreurTelechargement(
+                    "code d'erreur reçu : " + str(reponse.code) + " " + reponse.raison)
+
+            taille = reponse.taille_corps()
+            if taille < 0:
+                raise ErreurTelechargement("en-tête Content-Length absent")
+            return taille
+
+        except ErreurHTTP:
+            raise ErreurTelechargement("réponse HTTP invalide")
+        except OSError:
+            # Délai dépassé (timeout) ou connexion coupée par le serveur
+            # (ConnectionResetError...) : ce sont toutes des OSError.
+            raise ErreurTelechargement("connexion perdue avec le serveur")
+        finally:
+            connexion.fermer()
+
+    def telecharger_bloc(self, chemin, debut, fin):
+        """Télécharge seulement les octets debut..fin (inclus) du fichier.
+
+        Renvoie les octets reçus (bytes).
+        Ex : telecharger_bloc("/gros.bin", 0, 4095) -> les 4096 premiers octets.
+        """
+        connexion = self._ouvrir_connexion()
+        try:
+            # 1) GET avec l'en-tête Range : "bytes=0-4095"
+            plage = "bytes=" + str(debut) + "-" + str(fin)
+            self._envoyer_requete(connexion, chemin, "GET", {"Range": plage})
+
+            # 2) Le serveur doit répondre 206 Partial Content
+            reponse = self._recevoir_reponse(connexion)
+            if reponse.code != 206:
+                # Un serveur qui ne gère pas Range répond 200 avec TOUT le fichier
+                raise ErreurTelechargement(
+                    "réponse " + str(reponse.code) + " au lieu de 206 (Range non géré ?)")
+
+            # 3) Vérifier qu'on reçoit bien la plage demandée
+            #    Content-Range attendu : "bytes 0-4095/<taille totale>"
+            content_range = reponse.entetes.get("content-range", "")
+            if not content_range.startswith("bytes " + str(debut) + "-" + str(fin) + "/"):
+                raise ErreurTelechargement("mauvaise plage reçue : " + content_range)
+
+            # 4) Lire le corps dans la mémoire (un bloc = petit)
+            attendu = fin - debut + 1
+            memoire = io.BytesIO()   # se comporte comme un fichier, mais en mémoire
+            recus = connexion.lire_corps(attendu, memoire)
+            if recus < attendu:
+                raise ErreurTelechargement("connexion interrompue pendant un bloc")
+            return memoire.getvalue()
+
+        except ErreurHTTP:
+            raise ErreurTelechargement("réponse HTTP invalide")
+        except OSError:
+            # Délai dépassé (timeout) ou connexion coupée par le serveur
+            # (ConnectionResetError...) : ce sont toutes des OSError.
+            raise ErreurTelechargement("connexion perdue avec le serveur")
+        finally:
             connexion.fermer()
 
     # ------------------------------------------------------------------
@@ -96,14 +178,19 @@ class ClientHTTP:
             raise ErreurTelechargement("serveur injoignable")
         return ConnexionHTTP(sock, (self.hote, self.port))
 
-    def _envoyer_requete(self, connexion, chemin):
-        """Construit et envoie la requête GET."""
+    def _envoyer_requete(self, connexion, chemin, methode="GET", entetes_en_plus=None):
+        """Construit et envoie la requête (GET par défaut).
+
+        entetes_en_plus : en-têtes à ajouter, ex : {"Range": "bytes=0-4095"} (étape 2).
+        """
         entetes = {
             "Host": self.hote + ":" + str(self.port),  # obligatoire en HTTP/1.1
             "User-Agent": "ClientHTTP-Projet/1.0",      # qui fait la requête
             "Connection": "close",  # le serveur fermera après la réponse
         }
-        requete = RequeteHTTP("GET", chemin, entetes)
+        if entetes_en_plus:
+            entetes.update(entetes_en_plus)   # ajoute les en-têtes en plus
+        requete = RequeteHTTP(methode, chemin, entetes)
         connexion.envoyer(requete.vers_octets())
 
     def _recevoir_reponse(self, connexion):
